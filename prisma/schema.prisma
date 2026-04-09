@@ -1,0 +1,386 @@
+// Redação Nota Mil Admin — schema completo (PostgreSQL + Supabase Auth)
+// Documentação: documentação/SCHEMA_PRISMA.md
+
+generator client {
+  provider      = "prisma-client-js"
+  /// Necessário para funções serverless na Vercel (Linux OpenSSL 3).
+  binaryTargets = ["native", "rhel-openssl-3.0.x"]
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------------------------------------------------------------------------
+// Enums
+// ---------------------------------------------------------------------------
+
+enum UserRole {
+  ADMIN
+  PROFESSOR
+  ALUNO
+  RESPONSAVEL
+}
+
+enum Modalidade {
+  PRESENCIAL
+  ONLINE
+}
+
+enum StatusMatricula {
+  ATIVA
+  TRANCADA
+  CANCELADA
+  CONCLUIDA
+}
+
+enum TipoPagamento {
+  MENSALIDADE
+  MATRICULA
+  OUTRO
+}
+
+enum StatusPagamento {
+  PAGO
+  PENDENTE
+  VENCIDO
+  NEGOCIADO
+  ISENTO
+}
+
+enum StatusFrequencia {
+  PRESENTE
+  FALTA
+  FALTA_JUSTIFICADA
+  ATRASO
+}
+
+enum StatusAula {
+  AGENDADA
+  LIBERADA
+  REALIZADA
+  CANCELADA
+  REMARCADA
+}
+
+enum StatusRedacao {
+  ENTREGUE
+  NAO_ENTREGUE
+}
+
+enum TipoAviso {
+  GERAL
+  CURSO
+  TURMA
+  ALUNO
+}
+
+enum PrioridadeAviso {
+  NORMAL
+  ALTA
+}
+
+enum TipoNotificacao {
+  AULA
+  FINANCEIRO
+  FREQUENCIA
+  AVISO
+  REDACAO
+}
+
+// ---------------------------------------------------------------------------
+// Usuários e perfis (1 User : 0..1 perfil de negócio)
+// ---------------------------------------------------------------------------
+
+model User {
+  id             String   @id @default(uuid())
+  /// Opcional: vínculo com auth.users (Supabase)
+  supabaseUserId String?  @unique @map("supabase_user_id")
+  nome           String
+  email          String   @unique
+  telefone       String?
+  role           UserRole
+  ativo          Boolean  @default(true)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  aluno        Aluno?
+  responsavel Responsavel?
+  professor    Professor?
+
+  auditLogs    AuditLog[]
+  notificacoes Notificacao[]
+  avisosLidos  AvisoLeitura[]
+
+  @@index([role, ativo])
+}
+
+/// Perfil acadêmico: professor só se relaciona com turmas (via Turma.professorId).
+model Professor {
+  id        String   @id @default(uuid())
+  userId    String   @unique
+  ativo     Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user   User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  turmas Turma[]
+
+  @@index([userId])
+}
+
+/// Um responsável pode acompanhar vários alunos (Aluno.responsavelId).
+model Responsavel {
+  id     String @id @default(uuid())
+  userId String @unique
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  alunos Aluno[]
+
+  @@index([userId])
+}
+
+/// Regra de negócio: até 2 cursos simultâneos (matrículas ATIVA em cursos distintos) — validar na aplicação.
+model Aluno {
+  id             String    @id @default(uuid())
+  userId         String    @unique
+  /// Matrícula institucional legível (ex.: R0001) — pode ser gerada automaticamente.
+  matricula      String    @unique
+  dataNascimento DateTime
+  endereco       String?
+  responsavelId  String?
+  ativo          Boolean   @default(true)
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  user        User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  responsavel Responsavel?  @relation(fields: [responsavelId], references: [id])
+
+  matriculas  Matricula[]
+  pagamentos  Pagamento[]
+  frequencias Frequencia[]
+  redacoes    Redacao[]
+  avisos      Aviso[]
+
+  @@index([responsavelId])
+  @@index([matricula])
+}
+
+// ---------------------------------------------------------------------------
+// Acadêmico
+// ---------------------------------------------------------------------------
+
+model Curso {
+  id        String   @id @default(uuid())
+  nome      String
+  descricao String?
+  ativo     Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  turmas     Turma[]
+  matriculas Matricula[]
+  avisos     Aviso[]
+
+  @@index([ativo])
+}
+
+model Turma {
+  id            String     @id @default(uuid())
+  nome          String
+  cursoId       String
+  modalidade    Modalidade
+  professorId   String?
+  diasSemana    String[]
+  horarioInicio String
+  horarioFim    String
+  ativo         Boolean    @default(true)
+  createdAt     DateTime   @default(now())
+  updatedAt     DateTime   @updatedAt
+
+  curso     Curso      @relation(fields: [cursoId], references: [id], onDelete: Restrict)
+  professor Professor? @relation(fields: [professorId], references: [id])
+
+  matriculas  Matricula[]
+  aulas       Aula[]
+  frequencias Frequencia[]
+  redacoes    Redacao[]
+  avisos      Aviso[]
+
+  @@index([cursoId])
+  @@index([professorId])
+}
+
+/// Vínculo aluno–turma–curso; `codigo` opcional para número automático de contrato/matrícula.
+model Matricula {
+  id         String           @id @default(uuid())
+  alunoId    String
+  turmaId    String
+  cursoId    String
+  status     StatusMatricula
+  /// Código único gerado pelo sistema (ex.: MAT-2026-00001), opcional até a emissão.
+  codigo     String?          @unique
+  dataInicio DateTime
+  dataFim    DateTime?
+  createdAt  DateTime         @default(now())
+  updatedAt  DateTime         @updatedAt
+
+  aluno Aluno @relation(fields: [alunoId], references: [id], onDelete: Cascade)
+  turma Turma @relation(fields: [turmaId], references: [id], onDelete: Restrict)
+  curso Curso @relation(fields: [cursoId], references: [id], onDelete: Restrict)
+
+  @@index([alunoId])
+  @@index([turmaId])
+  @@index([alunoId, cursoId])
+}
+
+model Aula {
+  id        String     @id @default(uuid())
+  turmaId   String
+  data      DateTime
+  tema      String?
+  status    StatusAula
+  createdAt DateTime   @default(now())
+  updatedAt DateTime   @updatedAt
+
+  turma Turma @relation(fields: [turmaId], references: [id], onDelete: Cascade)
+
+  @@index([turmaId, data])
+}
+
+model Frequencia {
+  id         String           @id @default(uuid())
+  alunoId    String
+  turmaId    String
+  data       DateTime
+  status     StatusFrequencia
+  observacao String?
+  createdAt  DateTime         @default(now())
+  updatedAt  DateTime         @updatedAt
+
+  aluno Aluno @relation(fields: [alunoId], references: [id], onDelete: Cascade)
+  turma Turma @relation(fields: [turmaId], references: [id], onDelete: Cascade)
+
+  @@index([alunoId, turmaId])
+  @@unique([alunoId, turmaId, data])
+}
+
+model Pagamento {
+  id             String          @id @default(uuid())
+  alunoId        String
+  valor          Decimal         @db.Decimal(12, 2)
+  valorOriginal  Decimal?        @db.Decimal(12, 2)
+  desconto       Decimal?        @db.Decimal(12, 2)
+  tipo           TipoPagamento
+  status         StatusPagamento
+  dataVencimento DateTime
+  dataPagamento  DateTime?
+  observacao     String?
+  createdAt      DateTime        @default(now())
+  updatedAt      DateTime        @updatedAt
+
+  aluno Aluno @relation(fields: [alunoId], references: [id], onDelete: Cascade)
+
+  @@index([alunoId])
+  @@index([dataVencimento])
+  @@index([status])
+}
+
+model Redacao {
+  id         String        @id @default(uuid())
+  alunoId    String
+  turmaId    String
+  tema       String
+  data       DateTime
+  quantidade Int?
+  status     StatusRedacao
+  createdAt  DateTime      @default(now())
+  updatedAt  DateTime      @updatedAt
+
+  aluno Aluno @relation(fields: [alunoId], references: [id], onDelete: Cascade)
+  turma Turma @relation(fields: [turmaId], references: [id], onDelete: Restrict)
+
+  @@index([alunoId])
+  @@index([turmaId, data])
+}
+
+// ---------------------------------------------------------------------------
+// Comunicação e auditoria
+// ---------------------------------------------------------------------------
+
+/// Escopo: GERAL (sem FK), CURSO, TURMA ou ALUNO — combinar com validação na aplicação.
+model Aviso {
+  id         String          @id @default(uuid())
+  titulo     String
+  conteudo   String
+  tipo       TipoAviso
+  cursoId    String?
+  turmaId    String?
+  alunoId    String?
+  prioridade PrioridadeAviso @default(NORMAL)
+  fixado     Boolean         @default(false)
+  dataInicio DateTime
+  dataFim    DateTime?
+  ativo      Boolean         @default(true)
+  createdAt  DateTime        @default(now())
+  updatedAt  DateTime        @updatedAt
+
+  curso Curso? @relation(fields: [cursoId], references: [id])
+  turma Turma? @relation(fields: [turmaId], references: [id])
+  aluno Aluno? @relation(fields: [alunoId], references: [id])
+
+  leituras AvisoLeitura[]
+
+  @@index([tipo, ativo])
+  @@index([dataInicio, dataFim])
+}
+
+model AvisoLeitura {
+  id          String    @id @default(uuid())
+  avisoId     String
+  userId      String
+  lido        Boolean   @default(false)
+  dataLeitura DateTime?
+  createdAt   DateTime  @default(now())
+
+  aviso Aviso @relation(fields: [avisoId], references: [id], onDelete: Cascade)
+  user  User  @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([avisoId, userId])
+}
+
+/// Notificação in-app vinculada ao User destinatário.
+model Notificacao {
+  id        String            @id @default(uuid())
+  userId    String
+  titulo    String
+  mensagem  String
+  tipo      TipoNotificacao
+  lida      Boolean           @default(false)
+  createdAt DateTime          @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@index([lida])
+}
+
+/// Auditoria: ação, entidade, estado anterior/novo (JSON), usuário e metadados.
+model AuditLog {
+  id        String   @id @default(uuid())
+  userId    String
+  role      UserRole
+  action    String
+  entity    String
+  oldValue  Json?
+  newValue  Json?
+  ip        String?
+  userAgent String?
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@index([userId, createdAt])
+  @@index([entity, createdAt])
+}
